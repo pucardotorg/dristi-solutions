@@ -18,6 +18,7 @@ The signing core is identical for both modes -- only the Signer object differs.
 This module is intentionally court-agnostic: a thin, swappable signing core.
 """
 
+import asyncio
 import io
 import os
 import sys
@@ -412,3 +413,44 @@ def sign_pdf_bytes(pdf_bytes: bytes, page: int, x: float, y: float,
         _do_sign(signer_obj)
 
     return out_buf.getvalue()
+
+
+def sign_digest(digest: bytes, hash_algorithm: str = "sha256") -> tuple[bytes, str]:
+    """Sign an externally supplied ByteRange digest with the DSC token.
+
+    Used by the detached-signature flow (OnCourts eSign spec 0038 #7.2): the
+    court backend prepares the PDF, reserves the signature container and computes
+    the ByteRange digest, then asks this agent to sign *only that digest*. The
+    agent never sees or returns the document.
+
+    Returns ``(detached_cms_der, signer_common_name)`` where ``detached_cms_der``
+    is a detached CMS SignedData (ADOBE_PKCS7_DETACHED, i.e. ``use_pades=False``)
+    over ``digest``, ready for the backend to embed into the reserved container.
+    The signer backend (pkcs11 / software / winstore) is the same one the
+    whole-PDF path uses, so the PIN entered at START is reused.
+    """
+
+    signer_obj = _build_signer()
+
+    def _do(real_signer):
+        # async_sign does NOT hash its input: it signs the digest passed as
+        # data_digest. use_pades=False -> ADOBE_PKCS7_DETACHED, matching the
+        # subfilter the backend reserved the container with.
+        content_info = asyncio.run(
+            real_signer.async_sign(
+                data_digest=digest,
+                digest_algorithm=hash_algorithm,
+                use_pades=False,
+            )
+        )
+        try:
+            common_name = real_signer.signing_cert.subject.native.get("common_name") or ""
+        except Exception:
+            common_name = ""
+        return content_info.dump(), common_name
+
+    # PKCS#11 backend is a context manager that yields the real signer.
+    if hasattr(signer_obj, "__enter__"):
+        with signer_obj as real_signer:
+            return _do(real_signer)
+    return _do(signer_obj)

@@ -37,12 +37,12 @@ except Exception:  # pragma: no cover - dotenv is optional
     pass
 
 import uvicorn
-from fastapi import FastAPI, Form
+from fastapi import FastAPI, Form, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
-from pyhanko_signer import sign_pdf_bytes
+from pyhanko_signer import sign_digest, sign_pdf_bytes
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("pyhanko-bulksign")
@@ -118,3 +118,55 @@ async def sign(response: str = Form(...)):
     except Exception as e:  # noqa: BLE001 - report any failure to the client as Capricorn does
         log.exception("signing failed")
         return _build_response("failed", error=str(e))
+
+
+@app.post("/sign")
+async def sign_digest_endpoint(request: Request):
+    """Detached-signature endpoint for the OnCourts eSign backend (spec 0038 #7.2).
+
+    Unlike `POST /` (which signs a whole PDF the Capricorn way), this signs a
+    server-supplied ByteRange *digest* and returns a detached CMS/PKCS#7 — the
+    document never reaches the agent. The backend embeds the CMS into the
+    signature container it already reserved.
+
+    Request (application/json or application/x-www-form-urlencoded):
+        digest          hex ByteRange digest to sign (required)
+        hash_algorithm  sha256 | sha384 | sha512 (default sha256)
+        field_name, transaction_id   optional, for logging only
+
+    Response (application/json):
+        {"status":"ok","pkcs7":"<base64 detached CMS>","certificate_subject":"...","error":""}
+        {"status":"failed","pkcs7":"","error":"<message>"}
+    """
+    try:
+        if "application/json" in (request.headers.get("content-type") or ""):
+            payload = await request.json()
+        else:
+            payload = dict(await request.form())
+
+        digest_hex = str(payload.get("digest") or "").strip()
+        if not digest_hex:
+            return JSONResponse({"status": "failed", "pkcs7": "", "error": "no digest in request"})
+
+        hash_algorithm = str(payload.get("hash_algorithm") or "sha256").strip().lower()
+        txn = payload.get("transaction_id") or "-"
+        digest = bytes.fromhex(digest_hex)
+
+        log.info("sign-digest txn=%s alg=%s digest=%d bytes", txn, hash_algorithm, len(digest))
+
+        # async_sign runs asyncio.run() internally (via sign_digest), which cannot
+        # run inside FastAPI's event loop -> offload to a worker thread, as `/` does.
+        pkcs7, common_name = await run_in_threadpool(sign_digest, digest, hash_algorithm)
+
+        return JSONResponse(
+            {
+                "status": "ok",
+                "pkcs7": base64.b64encode(pkcs7).decode("ascii"),
+                "certificate_subject": common_name,
+                "error": "",
+            }
+        )
+
+    except Exception as e:  # noqa: BLE001 - report any failure to the client
+        log.exception("digest signing failed")
+        return JSONResponse({"status": "failed", "pkcs7": "", "error": str(e)})
