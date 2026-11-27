@@ -106,19 +106,24 @@ def _check_token(report):
         report.append("[INFO] DSC token library: none found (only needed for real signing). Looked in:")
         report.extend(f"         {p}" for p in searched)
         return
-    from token_utils import find_token_module
+    from token_utils import find_token_accounts
 
-    module, ids, tried = find_token_module(paths, prepare_module_dir)
+    accounts, tried = find_token_accounts(paths, prepare_module_dir)
+    tried_paths = {p for p, _ in tried}
     for path, result in tried:
         what = result if isinstance(result, str) else (
             f"{len(result)} certificate(s)" if result else "loaded OK, no token")
         report.append(f"[INFO] DSC token library {path}: {what}")
-    for path in paths[len(tried):]:
-        report.append(f"[INFO] DSC token library {path}: not tried (token already found)")
-    if not module:
+    for path in paths:
+        if path not in tried_paths:
+            report.append(f"[INFO] DSC token library {path}: skipped (its core library worked)")
+    if not accounts:
         report.append("[INFO] No token found. " + diagnostics.no_token_hint())
-    for i in ids:
-        report.append(f"[PASS] Token '{i['token_label']}': {i['cn'] or '(no CN)'}  [label: {i['cert_label']}]")
+    for i in accounts:
+        state = f"NOT usable: {i['problem']}" if i["problem"] else "usable"
+        report.append(f"[PASS] Token '{i['token_label']}': {i['cn'] or '(no CN)'}, valid till "
+                      f"{i['not_after'] or '?'} ({state}) [{os.path.basename(i['module'])}, "
+                      f"slot {i['slot_no']}]")
 
 
 class _Report(list):

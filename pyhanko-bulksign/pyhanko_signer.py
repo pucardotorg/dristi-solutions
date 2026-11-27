@@ -180,11 +180,13 @@ def find_pkcs11_modules():
 # The library that last found a token (set by token detection / START), used for
 # signing so that every request talks to the same, working library.
 _selected_module = None
+_selected_cert_sha1 = None   # the certificate the user chose (several on the computer)
 
 
-def select_module(path):
-    global _selected_module
+def select_module(path, cert_sha1=None):
+    global _selected_module, _selected_cert_sha1
     _selected_module = path
+    _selected_cert_sha1 = cert_sha1
 
 
 # --- Windows certificate store mode (SIGNER_MODE=winstore) ------------------
@@ -321,7 +323,7 @@ def _build_signer():
         # slot instead of refusing ("more than 1 slot") or tripping on bad ones.
         from token_utils import pick_identity
 
-        identity = pick_identity(module_path, cert_label)
+        identity = pick_identity(module_path, cert_label, _selected_cert_sha1)
         cert_label = identity["cert_label"]
 
         config = PKCS11SignatureConfig(

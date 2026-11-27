@@ -10,6 +10,8 @@ new DSC pendrive.
 Works the same on Linux (.so), Windows (.dll) and macOS (.dylib).
 """
 
+import datetime
+import hashlib
 import threading
 from typing import List, TypedDict
 
@@ -27,12 +29,41 @@ def describe_error(e: BaseException) -> str:
     return f"{type(e).__name__}: {text}" if text else type(e).__name__
 
 
+def signing_problem(cert: x509.Certificate):
+    """Why this certificate cannot sign now (expired, encryption-only, ...), or
+    None if it can. Shared by the token-library and Windows-store routes."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    validity = cert["tbs_certificate"]["validity"]
+    not_before, not_after = validity["not_before"].native, validity["not_after"].native
+    if now > not_after:
+        return f"expired on {not_after:%d-%m-%Y}"
+    if now < not_before:
+        return f"not valid until {not_before:%d-%m-%Y}"
+    usage = cert.key_usage_value
+    if usage is not None and not ({"digital_signature", "non_repudiation"} & set(usage.native)):
+        return "not a signing certificate (encryption only)"
+    if cert.public_key.algorithm != "rsa":
+        return f"unsupported key type {cert.public_key.algorithm}"
+    return None
+
+
+def cert_summary(der: bytes):
+    """(common name, sha1 fingerprint, 'dd-mm-yyyy' expiry, problem) of a DER cert."""
+    cert = x509.Certificate.load(der)
+    not_after = cert["tbs_certificate"]["validity"]["not_after"].native
+    return (cert.subject.native.get("common_name", "") or "", hashlib.sha1(der).hexdigest(),
+            f"{not_after:%d-%m-%Y}", signing_problem(cert))
+
+
 class TokenIdentity(TypedDict):
     token_label: str
     cert_label: str
     cert_id_hex: str
     cn: str
     slot_no: int   # index in lib.get_slots(); signing opens exactly this slot
+    cert_sha1: str  # fingerprint: removes duplicates, remembers the user's choice
+    not_after: str  # expiry, dd-mm-yyyy
+    problem: object  # None if usable for signing, else the reason
 
 
 # One caller at a time into each vendor library (token detection / self-test).
@@ -77,6 +108,48 @@ def list_token_identities_safe(module_path: str) -> List[TokenIdentity]:
             return list_token_identities(module_path)
 
     return call_with_timeout(locked)
+
+
+def _is_front_end(path: str) -> bool:
+    import os
+
+    return "signaturep11" in os.path.basename(path).lower()
+
+
+def find_token_accounts(candidates, prepare=None):
+    """
+    Every certificate on every plugged-in token, across all candidate libraries
+    (several tokens, possibly of different brands, can be plugged in at once).
+    Returns (accounts, tried): accounts are identities plus "module", one per
+    certificate fingerprint -- the same token seen through two libraries is
+    listed once, via the earlier (preferred) library. `tried` is
+    [(module, identities-or-error-string)].
+
+    A vendor front end (WatchData SignatureP11.dll) is skipped once its core
+    library (wdpkcs.dll) has worked: loading the front end afterwards would
+    leave the core initialised inside this process, so signing through the
+    core would then fail with "already initialized".
+    """
+    accounts, tried, seen, core_worked = [], [], set(), False
+    for path in candidates:
+        if _is_front_end(path) and core_worked:
+            continue
+        try:
+            if prepare:
+                prepare(path)
+            ids = list_token_identities_safe(path)
+        except Exception as e:  # noqa: BLE001 - note it, try the next library
+            tried.append((path, f"error: {describe_error(e)}"))
+            continue
+        tried.append((path, ids))
+        if ids and "wdpkcs" in path.lower():
+            core_worked = True
+        for i in ids:
+            key = i["cert_sha1"] or f"{path}|{i['slot_no']}|{i['cert_label']}"
+            if key not in seen:
+                seen.add(key)
+                accounts.append(dict(i, module=path))
+    return accounts, tried
 
 
 def find_token_module(candidates, prepare=None):
@@ -148,10 +221,9 @@ def list_token_identities(module_path: str) -> List[TokenIdentity]:
                         cert_id = bytes(cert[Attribute.ID]).hex()
                     except Exception:
                         cert_id = ""
-                    cn = ""
+                    cn, sha1, not_after, problem = "", "", "", None
                     try:
-                        der = bytes(cert[Attribute.VALUE])
-                        cn = x509.Certificate.load(der).subject.native.get("common_name", "") or ""
+                        cn, sha1, not_after, problem = cert_summary(bytes(cert[Attribute.VALUE]))
                     except Exception:
                         pass
                     identities.append(TokenIdentity(
@@ -160,6 +232,9 @@ def list_token_identities(module_path: str) -> List[TokenIdentity]:
                         cert_id_hex=cert_id,
                         cn=cn,
                         slot_no=slot_no,
+                        cert_sha1=sha1,
+                        not_after=not_after,
+                        problem=problem,
                     ))
         except pkcs11.PKCS11Error as e:
             # A token that can't be opened publicly -> try the others, but report
@@ -173,17 +248,23 @@ def list_token_identities(module_path: str) -> List[TokenIdentity]:
     return identities
 
 
-def pick_identity(module_path: str, cert_label=None) -> TokenIdentity:
+def pick_identity(module_path: str, cert_label=None, cert_sha1=None) -> TokenIdentity:
     """
-    The identity to sign with: the one whose certificate label is `cert_label`,
-    or the token's sole identity if no label is configured.
+    The identity to sign with: the certificate the user chose (`cert_sha1`), else
+    the one labelled `cert_label`, else the token's sole identity.
 
     Raises RuntimeError with an actionable message if no token is present or if
-    the token holds several certificates and no label is set.
+    the token holds several certificates and none was chosen.
     """
     ids = list_token_identities(module_path)
     if not ids:
         raise RuntimeError("No DSC token detected -- plug it in and try again.")
+    if cert_sha1:
+        match = [i for i in ids if i["cert_sha1"] == cert_sha1]
+        if not match:
+            raise RuntimeError("The chosen certificate is no longer available -- re-plug the "
+                               "token and click Detect.")
+        return match[0]
     if cert_label:
         match = [i for i in ids if i["cert_label"] == cert_label]
         if not match:

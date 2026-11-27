@@ -14,6 +14,10 @@ SIGNING WITH YOUR DSC TOKEN
    a. Close Capricorn if it is running (both use port 1620; only one can run).
    b. Plug in the DSC token.
    c. Open the app. The grey box should show the certificate name.
+      - Several tokens (or a token with several certificates)? A list appears in
+        the grey box: choose the certificate to sign with (name, expiry date and
+        token are shown). START will not run until one is chosen.
+      - Expired certificates are not offered for signing.
       - "DSC token library not found": copy the token's PKCS#11 library into this
         folder (next to the exe), or install the token's driver. Then click Detect.
         The message lists every place the app looked.

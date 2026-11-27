@@ -20,7 +20,6 @@ certificate in the store works this way.
 """
 
 import ctypes
-import datetime
 import hashlib
 import threading
 from ctypes import wintypes
@@ -28,6 +27,8 @@ from ctypes import wintypes
 from asn1crypto import algos, x509
 from pyhanko.sign.signers import Signer
 from pyhanko_certvalidator.registry import SimpleCertificateStore
+
+from token_utils import signing_problem
 
 # Key providers that keep keys in software (or the TPM), i.e. not a DSC token.
 SOFTWARE_PROVIDERS = {
@@ -175,23 +176,6 @@ def _provider(ctx):
     return ctypes.cast(raw, ctypes.POINTER(_KEY_PROV_INFO)).contents.pwszProvName or ""
 
 
-def _signing_problem(cert: x509.Certificate):
-    """Why this certificate cannot sign now, or None if it can."""
-    now = datetime.datetime.now(datetime.timezone.utc)
-    validity = cert["tbs_certificate"]["validity"]
-    not_before, not_after = validity["not_before"].native, validity["not_after"].native
-    if now > not_after:
-        return f"expired on {not_after:%d-%m-%Y}"
-    if now < not_before:
-        return f"not valid until {not_before:%d-%m-%Y}"
-    usage = cert.key_usage_value
-    if usage is not None and not ({"digital_signature", "non_repudiation"} & set(usage.native)):
-        return "not a signing certificate (encryption only)"
-    if cert.public_key.algorithm != "rsa":
-        return f"unsupported key type {cert.public_key.algorithm}"
-    return None
-
-
 def find_signing_certs(allow_software=False):
     """
     Store certificates with a private key, as dicts: name, provider, thumbprint
@@ -216,7 +200,8 @@ def find_signing_certs(allow_software=False):
                 "provider": provider,
                 "thumbprint": hashlib.sha1(der).hexdigest(),
                 "der": der,
-                "problem": _signing_problem(cert),
+                "problem": signing_problem(cert),
+                "not_after": f"{cert['tbs_certificate']['validity']['not_after'].native:%d-%m-%Y}",
             })
     finally:
         c.CertCloseStore(store, 0)

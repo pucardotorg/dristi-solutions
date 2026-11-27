@@ -55,42 +55,106 @@ PANEL = "#eef5f5"
 
 def _locate_token():
     """
-    Try every token library on this computer (bundled first, then installed
-    vendor drivers) and select the first that sees a token; signing then uses
-    it. Returns dict(module, ids, needs_setup, hint, tried). Raises with the list
-    of places searched if there is no token library at all.
+    Find every DSC certificate the user could sign with on this computer:
+    through every token library (bundled first, then installed vendor drivers)
+    and, on Windows, the certificate store (the route Capricorn uses) -- several
+    tokens, of any brands, may be plugged in at once.
+
+    Returns dict(accounts, unusable, needs_setup, hint, tried). Each account is
+    a dict with "label" (what the user sees), "key" (its certificate
+    fingerprint) and what _apply_account() needs to sign with it. Raises with
+    the places searched if there is no token library at all.
     """
-    from pyhanko_signer import (find_pkcs11_modules, prepare_module_dir,
-                                require_pkcs11_module, select_module)
-    from token_utils import find_token_module
+    from pyhanko_signer import find_pkcs11_modules, prepare_module_dir, require_pkcs11_module
+    from token_utils import find_token_accounts
 
     paths, _ = find_pkcs11_modules()
-    module, ids, tried = find_token_module(paths, prepare_module_dir) if paths else (None, [], [])
-    if module:
-        select_module(module)
-        return {"module": module, "ids": ids, "needs_setup": False, "hint": "", "tried": tried}
+    found, tried = find_token_accounts(paths, prepare_module_dir) if paths else ([], [])
+    accounts = [{
+        "kind": "pkcs11", "key": i["cert_sha1"] or f"{i['module']}|{i['slot_no']}",
+        "cn": i["cn"] or i["cert_label"] or "(no name)", "not_after": i["not_after"],
+        "problem": i["problem"], "module": i["module"], "cert_sha1": i["cert_sha1"],
+        "via": f"{i['token_label'] or 'token'} ({os.path.basename(i['module'])})",
+    } for i in found]
 
-    # Windows: no PKCS#11 library reads the token -> sign through the Windows
-    # certificate store, as Capricorn does (works for any brand whose driver
-    # registers its certificate there; see winstore.py).
-    store = _locate_store_cert() if os.name == "nt" else None
-    if store and store.get("cert"):
-        cert = store["cert"]
-        return {"module": None, "store": cert, "needs_setup": False, "hint": "", "tried": tried,
-                "ids": [{"cn": cert["name"], "cert_label": f"Windows store, {cert['provider']}",
-                         "token_label": "", "cert_id_hex": cert["thumbprint"], "slot_no": None}]}
-    if not paths and not (store and store.get("hint")):
+    store_hint = ""
+    if os.name == "nt":
+        store, store_hint = _store_accounts({a["key"] for a in accounts},
+                                            fallback=not accounts)
+        accounts += store
+
+    usable = [a for a in accounts if not a["problem"]]
+    unusable = [a for a in accounts if a["problem"]]
+    _label_accounts(usable)
+    result = {"accounts": usable, "unusable": unusable, "needs_setup": False,
+              "hint": "", "tried": tried}
+    if usable:
+        return result
+    if unusable:
+        result["hint"] = ("The DSC certificate cannot be used: " + "; ".join(
+            f"{a['cn']} {a['problem']}" for a in unusable) + ".")
+        return result
+    if not paths and not store_hint:
         require_pkcs11_module()  # raises "not found" + where it looked
-    # No library sees a token: maybe this OS's one-time setup for the bundled
+    # No certificate anywhere: maybe this OS's one-time setup for the bundled
     # library is missing (Linux USB access / macOS driver).
-    needs_setup = any(_needs_os_setup(p) for p in paths)
-    hint = ""
-    if not needs_setup:
+    result["needs_setup"] = any(_needs_os_setup(p) for p in paths)
+    if not result["needs_setup"]:
         import diagnostics
 
-        hint = (store or {}).get("hint") or diagnostics.no_token_hint()
-    return {"module": paths[0] if paths else None, "ids": [], "needs_setup": needs_setup,
-            "hint": hint, "tried": tried}
+        result["hint"] = store_hint or diagnostics.no_token_hint()
+    return result
+
+
+def _store_accounts(known_keys, fallback):
+    """
+    Windows certificate-store accounts not already found through a token library
+    (same fingerprint = same certificate). Only certificates whose token is
+    plugged in, unless `fallback` (nothing else found) -- then any usable one,
+    in case the presence check is not supported by that token's driver.
+    Returns (accounts, hint).
+    """
+    import winstore
+
+    try:
+        certs = winstore.find_signing_certs()
+    except Exception as e:  # noqa: BLE001
+        return [], f"Could not read the Windows certificate store ({e})."
+    certs = [c for c in certs if c["thumbprint"] not in known_keys]
+    present = [c for c in certs if not c["problem"] and winstore.is_present(c)]
+    chosen = present or ([c for c in certs if not c["problem"]] if fallback else [])
+    # Report unusable ones (e.g. expired) only if nothing usable was found.
+    if not chosen and fallback:
+        chosen = [c for c in certs if c["problem"]]
+    return [{
+        "kind": "winstore", "key": c["thumbprint"], "cn": c["name"],
+        "not_after": c.get("not_after", ""), "problem": c["problem"], "cert": c,
+        "via": f"Windows store, {c['provider']}",
+    } for c in chosen], ""
+
+
+def _label_accounts(accounts):
+    """What the user sees in the list: name, expiry, where it was found; a short
+    fingerprint is added only where two entries would otherwise look the same."""
+    for a in accounts:
+        till = f" — valid till {a['not_after']}" if a["not_after"] else ""
+        a["label"] = f"{a['cn']}{till} — {a['via']}"
+    labels = [a["label"] for a in accounts]
+    for a in accounts:
+        if labels.count(a["label"]) > 1:
+            a["label"] += f" [{a['key'][:8]}]"
+
+
+def _apply_account(account):
+    """Make `account` the one signing uses (token library or Windows store)."""
+    from pyhanko_signer import select_module, select_store_cert
+
+    if account["kind"] == "winstore":
+        select_store_cert(account["cert"])
+        os.environ["SIGNER_MODE"] = "winstore"
+    else:
+        select_module(account["module"], account["cert_sha1"] or None)
+        os.environ["SIGNER_MODE"] = "pkcs11"
 
 
 def _close_store_session():
@@ -101,37 +165,6 @@ def _close_store_session():
         close_store_session()
     except Exception:  # noqa: BLE001
         pass
-
-
-def _locate_store_cert():
-    """
-    The DSC certificate to use from the Windows store: hardware-backed, valid,
-    for signing -- preferring ones whose token is plugged in. Returns
-    {"cert": info} or {"hint": why none is usable}, or None if nothing found.
-    """
-    import winstore
-
-    try:
-        certs = winstore.find_signing_certs()
-    except Exception as e:  # noqa: BLE001
-        return {"hint": f"Could not read the Windows certificate store ({e})."}
-    if not certs:
-        return None
-    usable = [c for c in certs if not c["problem"]]
-    if not usable:
-        return {"hint": "The token's certificate cannot be used: " + "; ".join(
-            f"{c['name']} {c['problem']}" for c in certs) + "."}
-    present = [c for c in usable if winstore.is_present(c)]
-    chosen = present or usable
-    names = {c["thumbprint"] for c in chosen}
-    if len(names) > 1:
-        return {"hint": "Several DSC certificates are available (" + "; ".join(
-            f"{c['name']} ({c['provider']})" for c in chosen) + "). Plug in only the "
-            "token you want to sign with, then click Detect."}
-    from pyhanko_signer import select_store_cert
-
-    select_store_cert(chosen[0])
-    return {"cert": chosen[0]}
 
 
 def _needs_os_setup(module_path) -> bool:
@@ -164,6 +197,8 @@ class BulkSignApp:
         self.thread = None
         self.log_queue: "queue.Queue[str]" = queue.Queue()
         self._setup_offered = False
+        self.accounts = []        # certificates found by the last Detect
+        self.chosen_key = None    # fingerprint of the certificate chosen to sign with
 
         root.title("OnCourts Bulk Sign")
         root.configure(bg=BG)
@@ -204,6 +239,14 @@ class BulkSignApp:
                                     bg="#dcebeb", fg=TEAL, relief="flat",
                                     font=("Segoe UI", 9, "bold"), cursor="hand2", padx=10)
         self.detect_btn.pack(side="right", anchor="n")
+        # Certificate picker: shown only when several certificates are found
+        # (several tokens plugged in, or a token holding more than one).
+        from tkinter import ttk
+
+        self.account_var = tk.StringVar()
+        self.account_box = ttk.Combobox(tbox, textvariable=self.account_var, state="readonly",
+                                        font=("Segoe UI", 9))
+        self.account_box.bind("<<ComboboxSelected>>", self._on_account_chosen)
 
         self.pin_var = tk.StringVar()
         tk.Label(self.dsc_frame, text="DSC token PIN", bg=BG, fg="#1a2b34",
@@ -248,6 +291,7 @@ class BulkSignApp:
     def _set_controls_running(self, running: bool):
         state = "disabled" if running else "normal"
         self.start_btn.configure(state=state)
+        self.account_box.configure(state="disabled" if running else "readonly")
         self.stop_btn.configure(state="normal" if running else "disabled")
 
     # ----- logging ----------------------------------------------------------
@@ -285,12 +329,10 @@ class BulkSignApp:
         threading.Thread(target=self._detect_worker, daemon=True).start()
 
     def _detect_worker(self):
-        module_path = None
         try:
             found = _locate_token()
-            module_path = found["module"]
             self._log_tried(found["tried"])
-            if not found["ids"]:
+            if not found["accounts"]:
                 import diagnostics
 
                 # Does the token work through Windows (as Capricorn uses it)?
@@ -299,11 +341,10 @@ class BulkSignApp:
             if found["needs_setup"]:
                 self.root.after(0, self._on_setup_needed)
                 return
-            self.root.after(0, lambda: self._on_token_detected(
-                module_path, found["ids"], None, found["hint"]))
+            self.root.after(0, lambda: self._on_accounts(found, None))
         except Exception as e:  # noqa: BLE001 - show any failure in the panel
             err = str(e)  # `e` is cleared when the except block exits
-            self.root.after(0, lambda: self._on_token_detected(module_path, None, err))
+            self.root.after(0, lambda: self._on_accounts(None, err))
 
     def _log_tried(self, tried):
         """Activity line per library tried, when more than one was needed."""
@@ -314,29 +355,48 @@ class BulkSignApp:
                 f"{len(result)} certificate(s)" if result else "no token")
             self._log(f"Token library {os.path.basename(path)}: {what}")
 
-    def _on_token_detected(self, module_path, ids, err, hint=""):
+    def _on_accounts(self, found, err):
+        """Show what Detect found: nothing, one certificate, or a list to choose
+        from (the choice is kept across Detects while that certificate is there)."""
         self.detect_btn.configure(state="normal")
-        lib = f"\nLibrary: {module_path}" if module_path else ""
-        if err is not None:
-            self.token_var.set(f"DSC token: could not read — {err}")
-            self._log(f"Token check failed: {err}")
-            return
-        if not ids:
-            self.token_var.set(f"DSC token: none found. {hint or 'Plug it in, then click Detect.'}{lib}")
-            if hint:
+        self.accounts = (found or {}).get("accounts", [])
+        if err is not None or not self.accounts:
+            self.account_box.pack_forget()
+            self.chosen_key = None
+            if err is not None:
+                self.token_var.set(f"DSC token: could not read — {err}")
+                self._log(f"Token check failed: {err}")
+            else:
+                hint = found.get("hint") or "Plug it in, then click Detect."
+                self.token_var.set(f"DSC token: none found. {hint}")
                 self._log(f"No DSC token found: {hint}")
             return
-        if len(ids) == 1:
-            i = ids[0]
-            cn = i.get("cn") or "(no common name)"
-            self.token_var.set(f"DSC token: {cn}\nCertificate label: {i['cert_label']}{lib}")
+        if len(self.accounts) == 1:
+            self.account_box.pack_forget()
+            a = self.accounts[0]
+            self.chosen_key = a["key"]
+            till = f"\nValid till {a['not_after']}" if a["not_after"] else ""
+            self.token_var.set(f"DSC token: {a['cn']}{till}\nVia: {a['via']}")
+            return
+        keys = [a["key"] for a in self.accounts]
+        if self.chosen_key not in keys:
+            self.chosen_key = None
+        self.account_box.configure(values=[a["label"] for a in self.accounts])
+        if self.chosen_key:
+            self.account_box.current(keys.index(self.chosen_key))
         else:
-            lines = "\n".join(
-                f"  • {i.get('cn') or '(no CN)'}  [{i['cert_label']}]" for i in ids
-            )
-            self.token_var.set(
-                f"DSC token: {len(ids)} certificates found — set PKCS11_CERT_LABEL in .env:\n{lines}{lib}"
-            )
+            self.account_var.set("Choose the certificate to sign with…")
+        self.account_box.pack(fill="x", padx=10, pady=(0, 10))
+        self.token_var.set(f"DSC token: {len(self.accounts)} certificates found — choose the "
+                           "one to sign with:")
+        self._log(f"{len(self.accounts)} DSC certificates found: " +
+                  "; ".join(a["label"] for a in self.accounts))
+
+    def _on_account_chosen(self, _event=None):
+        i = self.account_box.current()
+        if 0 <= i < len(self.accounts):
+            self.chosen_key = self.accounts[i]["key"]
+            self._log(f"Selected: {self.accounts[i]['label']}")
 
     # ----- one-time per-computer setup (Linux USB access / macOS driver) ----
     def _on_setup_needed(self):
@@ -386,6 +446,11 @@ class BulkSignApp:
 
         if self.server is not None:
             return
+        if len(self.accounts) > 1 and not self.chosen_key:
+            messagebox.showwarning("Choose a certificate",
+                                   "Several DSC certificates were found. Choose the one to "
+                                   "sign with from the list in the token box.")
+            return
         pin = self.pin_var.get().strip()
         if not pin:
             messagebox.showwarning("PIN required", "Please enter your DSC token PIN.")
@@ -407,21 +472,29 @@ class BulkSignApp:
             self._log("Checking token and PIN…")
             from pyhanko_signer import validate_signer
 
-            # Pick the library that actually sees the token (bundled HYP2003, an
-            # installed ProxKey driver, ...); signing then uses that library.
+            # Look again (a token may have been unplugged since Detect) and use the
+            # certificate the user chose -- or the only one there is.
             found = _locate_token()
-            if not found["ids"]:
+            accounts = found["accounts"]
+            if not accounts:
                 if found["needs_setup"]:
                     raise RuntimeError("One-time DSC token setup is not done on this "
                                        "computer yet. Click 'Set up' in the token box first.")
                 raise RuntimeError("No DSC token found. " + found["hint"])
-            if found.get("store"):
-                os.environ["SIGNER_MODE"] = "winstore"
-                self._log("Using the Windows certificate store "
-                          f"({found['store']['provider']}).")
+            chosen = self.chosen_key
+            if chosen:
+                account = next((a for a in accounts if a["key"] == chosen), None)
+                if account is None:
+                    raise RuntimeError("The chosen DSC certificate is no longer available. "
+                                       "Plug that token back in and click Detect.")
+            elif len(accounts) == 1:
+                account = accounts[0]
             else:
-                os.environ["SIGNER_MODE"] = "pkcs11"
-                self._log(f"Using token library: {found['module']}")
+                self.root.after(0, lambda: self._on_accounts(found, None))
+                raise RuntimeError("Several DSC certificates were found. Choose the one to "
+                                   "sign with from the list, then click START.")
+            _apply_account(account)
+            self._log(f"Signing with: {account['label']}")
 
             cn = validate_signer()
             self._log(f"Token OK{f' — {cn}' if cn else ''}.")
